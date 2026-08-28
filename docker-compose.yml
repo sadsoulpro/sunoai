@@ -1,0 +1,107 @@
+services:
+  postgres:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-sunostreamer}
+      POSTGRES_USER: ${POSTGRES_USER:-sunostreamer}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  redis:
+    image: redis:8-alpine
+    restart: unless-stopped
+    command: redis-server --appendonly yes
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  api:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    restart: unless-stopped
+    environment: &app-environment
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-sunostreamer}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-sunostreamer}
+      REDIS_URL: redis://redis:6379/0
+      ADMIN_EMAIL: ${ADMIN_EMAIL}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD}
+      JWT_SECRET: ${JWT_SECRET}
+      COOKIE_SECURE: ${COOKIE_SECURE:-true}
+      SUNO_AUTOMATION_MODE: ${SUNO_AUTOMATION_MODE:-mock}
+      SUNO_BASE_URL: ${SUNO_BASE_URL:-https://suno.com}
+      SUNO_GENERATION_TIMEOUT_SECONDS: ${SUNO_GENERATION_TIMEOUT_SECONDS:-1200}
+      BROWSER_HEADLESS: ${BROWSER_HEADLESS:-false}
+      BROWSER_LOGIN_ONLY: ${BROWSER_LOGIN_ONLY:-false}
+    volumes:
+      - app_data:/data
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/api/health')"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  worker:
+    build:
+      context: .
+      dockerfile: worker/Dockerfile
+    restart: unless-stopped
+    shm_size: 2gb
+    environment: *app-environment
+    volumes:
+      - app_data:/data
+    ports:
+      - "127.0.0.1:${NOVNC_PORT:-7900}:6080"
+    depends_on:
+      api:
+        condition: service_healthy
+
+  frontend:
+    build:
+      context: frontend
+      args:
+        NEXT_PUBLIC_NOVNC_URL: ${NEXT_PUBLIC_NOVNC_URL:-http://localhost:7900/vnc.html?autoconnect=true&resize=scale}
+    restart: unless-stopped
+    environment:
+      NEXT_PUBLIC_NOVNC_URL: ${NEXT_PUBLIC_NOVNC_URL:-http://localhost:7900/vnc.html?autoconnect=true&resize=scale}
+    depends_on:
+      api:
+        condition: service_healthy
+
+  caddy:
+    image: caddy:2.10-alpine
+    restart: unless-stopped
+    environment:
+      DOMAIN: ${DOMAIN}
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      - frontend
+
+volumes:
+  postgres_data:
+  redis_data:
+  app_data:
+  caddy_data:
+  caddy_config:
